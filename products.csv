@@ -1,3 +1,7 @@
 sku_group,store_name,label,url,is_competitor
-PS5-PRO-2TB,Magazinul Meu,Consola Sony PS5 Pro 2TB Digital,https://exemplu-client.ro/ps5-pro-2tb,false
-PS5-PRO-2TB,EvoMag,Consola Sony PS5 Pro 2TB Digital,https://www.evomag.ro/componente-pc-gaming-gaming-console/sony-consola-sony-playstation-5-pro-digital-edition-ps5-2-tb-alb-4190226.html,true
+HUAWEI-10KTL-M1,DepozitSolar,Invertor Huawei SUN2000-10KTL-M1,https://depozitsolar.ro/invertoare/invertor-hibrid-trifazat-huawei-sun2000-10ktl-m1-hc.html,false
+HUAWEI-5KTL-M1,DepozitSolar,Invertor Huawei SUN2000-5KTL-M1,https://depozitsolar.ro/invertoare/invertor-hibrid-trifazat-huawei-sun2000-5ktl-m1-5kw-m1.html,false
+HUAWEI-LUNA-5KWH,DepozitSolar,Baterie Huawei LUNA2000-5-S0,https://depozitsolar.ro/acumulatori/baterie-huawei-5kwh-luna2000-5-s0.html,false
+DEYE-12K-SG04LP3,Solverse,Invertor Deye SUN-12K-SG04LP3-EU,https://solverse.ro/produs/invertor-deye-hibrid-12kw-trifazat-48v-2xmppt-sun-12k-sg04lp3-eu/,false
+FRONIUS-GEN24-10,KitOffGrid,Invertor Fronius Symo GEN24 10.0 Plus,https://kitoffgrid.ro/invertoare/557-fronius-symo-gen24-100-plus.html,false
+VICTRON-MP2-5000,KitOffGrid,Invertor Victron MultiPlus-II 48/5000/70-50,https://kitoffgrid.ro/invertoare-%C8%99i-%C3%AEnc%C4%83rc%C4%83toare/254-victron-multiplus-ii-48500070-50-230v-gx.html,false
