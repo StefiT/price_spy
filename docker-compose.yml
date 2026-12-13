@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: pricespy-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: spy_user
+      POSTGRES_PASSWORD: spy_password
+      POSTGRES_DB: pricespy_db
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+
+volumes:
+  pgdata:
