@@ -3,10 +3,14 @@ import csv
 import sqlite3
 from pathlib import Path
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
-import httpx
 
 from build_site import OUTPUT_DIR, render_html
-from discover import collect_competitor_urls, find_best_candidate_urls
+from discover import (
+    collect_competitor_urls,
+    find_best_candidate_urls,
+    load_catalog_seeds,
+    tokenize,
+)
 from extractor import fetch_and_parse_product
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -103,9 +107,9 @@ def sync_csv_configs(conn: sqlite3.Connection):
     conn.commit()
 
 
-async def run_auto_discovery(conn: sqlite3.Connection, http_client: httpx.AsyncClient):
+async def run_auto_discovery(conn: sqlite3.Connection, curl_client: CurlAsyncSession):
     domains = conn.execute("SELECT store_name, base_url FROM competitor_domains WHERE active = 1;").fetchall()
-    base_products = conn.execute(
+    db_products = conn.execute(
         """
         SELECT tp.sku_group, tp.label,
                (SELECT price FROM price_snapshots WHERE product_id = tp.id ORDER BY id DESC LIMIT 1) AS ref_price
@@ -115,48 +119,72 @@ async def run_auto_discovery(conn: sqlite3.Connection, http_client: httpx.AsyncC
         """
     ).fetchall()
 
+    targets_by_sku: dict[str, dict] = {}
+    for r in db_products:
+        targets_by_sku[r["sku_group"]] = {
+            "sku_group": r["sku_group"],
+            "label": r["label"],
+            "ref_price": float(r["ref_price"]) if r["ref_price"] else None,
+            "min_price": None,
+            "max_price": None,
+        }
+    for seed in load_catalog_seeds():
+        sku = seed["sku_group"]
+        if sku not in targets_by_sku:
+            targets_by_sku[sku] = seed
+        else:
+            targets_by_sku[sku]["min_price"] = seed["min_price"]
+            targets_by_sku[sku]["max_price"] = seed["max_price"]
+
+    base_products = list(targets_by_sku.values())
     if not domains or not base_products:
         return
 
     existing_urls = {r["url"] for r in conn.execute("SELECT url FROM tracked_products;").fetchall()}
 
-    async with CurlAsyncSession(impersonate="chrome") as curl_client:
-        for dom in domains:
-            print(f"🔎 Discovery pe {dom['store_name']}...")
-            urls = await collect_competitor_urls(curl_client, dom["base_url"])
-            for prod in base_products:
-                already_has_store = conn.execute(
-                    "SELECT 1 FROM tracked_products WHERE sku_group = ? AND store_name = ? AND active = 1;",
-                    (prod["sku_group"], dom["store_name"]),
-                ).fetchone()
-                if already_has_store:
+    for dom in domains:
+        print(f"🔎 Discovery pe {dom['store_name']}...")
+        urls = await collect_competitor_urls(curl_client, dom["base_url"])
+        tokenized_urls = [(u, tokenize(u.rstrip("/").split("/")[-1])) for u in urls]
+
+        for prod in base_products:
+            already_has_store = conn.execute(
+                "SELECT 1 FROM tracked_products WHERE sku_group = ? AND store_name = ? AND active = 1;",
+                (prod["sku_group"], dom["store_name"]),
+            ).fetchone()
+            if already_has_store:
+                continue
+
+            candidates = find_best_candidate_urls(tokenized_urls, prod["label"], top_n=5)
+            for cand_url in candidates:
+                if cand_url in existing_urls:
+                    continue
+                parsed = await fetch_and_parse_product(curl_client, cand_url)
+                if not parsed or parsed.get("price") is None:
                     continue
 
-                candidates = find_best_candidate_urls(urls, prod["label"], top_n=5)
-                for cand_url in candidates:
-                    if cand_url in existing_urls:
-                        continue
-                    parsed = await fetch_and_parse_product(http_client, cand_url)
-                    if not parsed or parsed.get("price") is None:
-                        continue
-                    ref_price = float(prod["ref_price"]) if prod["ref_price"] else None
-                    if ref_price and parsed["price"] < ref_price * 0.45:
-                        continue
+                price = float(parsed["price"])
+                if prod["min_price"] and price < prod["min_price"]:
+                    continue
+                if prod["max_price"] and price > prod["max_price"]:
+                    continue
+                if prod["ref_price"] and price < prod["ref_price"] * 0.45:
+                    continue
 
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO tracked_products (sku_group, store_name, label, url, is_competitor, active)
-                        VALUES (?, ?, ?, ?, 1, 1);
-                        """,
-                        (prod["sku_group"], dom["store_name"], parsed.get("name") or prod["label"], cand_url),
-                    )
-                    conn.commit()
-                    existing_urls.add(cand_url)
-                    print(f"   ✅ Adăugat automat [{dom['store_name']}]: {parsed.get('name')} -> {parsed['price']} RON")
-                    break
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tracked_products (sku_group, store_name, label, url, is_competitor, active)
+                    VALUES (?, ?, ?, ?, 1, 1);
+                    """,
+                    (prod["sku_group"], dom["store_name"], parsed.get("name") or prod["label"], cand_url),
+                )
+                conn.commit()
+                existing_urls.add(cand_url)
+                print(f"   ✅ Adăugat automat [{dom['store_name']}] ({prod['sku_group']}): {parsed.get('name')} -> {price} RON")
+                break
 
 
-async def check_all_products(conn: sqlite3.Connection, http_client: httpx.AsyncClient):
+async def check_all_products(conn: sqlite3.Connection, curl_client: CurlAsyncSession):
     products = conn.execute(
         "SELECT id, sku_group, store_name, label, url, is_competitor FROM tracked_products WHERE active = 1;"
     ).fetchall()
@@ -164,7 +192,7 @@ async def check_all_products(conn: sqlite3.Connection, http_client: httpx.AsyncC
 
     async def process(prod):
         async with sem:
-            data = await fetch_and_parse_product(http_client, prod["url"])
+            data = await fetch_and_parse_product(curl_client, prod["url"])
             if not data or data.get("source") == "none":
                 return
 
@@ -251,10 +279,10 @@ async def run():
     conn = init_sqlite()
     sync_csv_configs(conn)
 
-    async with httpx.AsyncClient() as http_client:
-        await check_all_products(conn, http_client)
-        await run_auto_discovery(conn, http_client)
-        await check_all_products(conn, http_client)
+    async with CurlAsyncSession(impersonate="chrome") as curl_client:
+        await check_all_products(conn, curl_client)
+        await run_auto_discovery(conn, curl_client)
+        await check_all_products(conn, curl_client)
 
     build_static_site(conn)
     conn.close()

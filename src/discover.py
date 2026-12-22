@@ -7,7 +7,6 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
-import httpx
 from db import get_db_pool
 from extractor import fetch_and_parse_product
 
@@ -20,16 +19,21 @@ STOPWORDS = {
     "alb", "negru", "invertor", "hibrid", "trifazat", "monofazat", "grid",
     "baterie", "acumulator", "panou", "fotovoltaic", "solar", "modul",
     "statie", "incarcare", "auto", "smart", "meter", "eu", "wlan", "fe",
+    "polizor", "unghiular", "masina", "gaurit", "ciocan", "rotopercutor",
+    "aspirator", "aer", "conditionat", "centrala", "termica",
 }
 VARIANT_TOKENS = {"pro", "slim", "mini", "max", "ultra", "plus", "lite", "neo", "gx"}
+BRAND_TOKENS = {
+    "huawei", "deye", "fronius", "victron", "pylontech", "byd",
+    "trina", "longi", "jinko", "makita", "bosch", "dewalt",
+    "karcher", "gree", "daikin", "ariston", "motan",
+}
 
 
 def tokenize(text: str) -> set[str]:
     nfkd = unicodedata.normalize("NFKD", text or "")
     clean = "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
-    # 6.0 -> 6, 10.0 -> 10
     clean = re.sub(r"\b(\d+)\.0\b", r"\1", clean)
-    # 5.1 -> 51 (unele slug-uri scot punctul, altele pun cratimă)
     clean = re.sub(r"\b(\d+)[\s-]+(tb|gb|mb|w|kw|kwh|v|hz|ah)\b", r"\1\2", clean)
     tokens = set(re.findall(r"[a-z0-9]{2,}|\b\d\b", clean))
     return tokens - STOPWORDS
@@ -78,25 +82,30 @@ def _parse_sitemap_text(text: str) -> tuple[list[str], list[str]]:
 
 
 async def fetch_xml_urls(curl_client: CurlAsyncSession, url: str) -> tuple[list[str], list[str]]:
-    try:
-        resp = await curl_client.get(url, timeout=25)
-        if resp.status_code != 200:
-            print(f"   [Sitemap] HTTP {resp.status_code} la {url}")
+    for attempt in range(2):
+        try:
+            resp = await curl_client.get(url, timeout=25)
+            if resp.status_code == 429 and attempt == 0:
+                await asyncio.sleep(3)
+                continue
+            if resp.status_code != 200:
+                print(f"   [Sitemap] HTTP {resp.status_code} la {url}")
+                return [], []
+
+            raw = resp.content
+            if url.endswith(".gz") or raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            text = raw.decode("utf-8", errors="ignore")
+
+            if "<html" in text[:500].lower():
+                print(f"   [Sitemap] Răspuns HTML (blocaj WAF/404) în loc de XML la {url}")
+                return [], []
+
+            return _parse_sitemap_text(text)
+        except Exception as e:
+            print(f"   [Sitemap] Eroare la {url}: {e}")
             return [], []
-
-        raw = resp.content
-        if url.endswith(".gz") or raw[:2] == b"\x1f\x8b":
-            raw = gzip.decompress(raw)
-        text = raw.decode("utf-8", errors="ignore")
-
-        if "<html" in text[:500].lower():
-            print(f"   [Sitemap] Răspuns HTML (blocaj WAF/404) în loc de XML la {url}")
-            return [], []
-
-        return _parse_sitemap_text(text)
-    except Exception as e:
-        print(f"   [Sitemap] Eroare la {url}: {e}")
-        return [], []
+    return [], []
 
 
 async def collect_competitor_urls(curl_client: CurlAsyncSession, base_url: str, max_sitemaps: int = 40) -> list[str]:
@@ -135,19 +144,23 @@ async def collect_competitor_urls(curl_client: CurlAsyncSession, base_url: str, 
     return all_urls
 
 
-def find_best_candidate_urls(candidate_urls: list[str], product_label: str, top_n: int = 10) -> list[str]:
+def find_best_candidate_urls(
+    tokenized_urls: list[tuple[str, set[str]]],
+    product_label: str,
+    top_n: int = 6,
+) -> list[str]:
     target_tokens = tokenize(product_label)
     if not target_tokens:
         return []
 
-    must_have = {t for t in target_tokens if t in VARIANT_TOKENS or any(ch.isdigit() for ch in t)}
+    must_have = {
+        t for t in target_tokens
+        if t in VARIANT_TOKENS or t in BRAND_TOKENS or any(ch.isdigit() for ch in t)
+    }
     min_required = max(2, int(len(target_tokens) * 0.6))
 
     scored = []
-    for url in candidate_urls:
-        slug = url.rstrip("/").split("/")[-1]
-        slug_tokens = tokenize(slug)
-
+    for url, slug_tokens in tokenized_urls:
         if must_have and not must_have.issubset(slug_tokens):
             continue
 
@@ -173,7 +186,10 @@ async def run_discovery():
             """
         )
         db_domains = await conn.fetch("SELECT store_name, base_url FROM competitor_domains WHERE active = TRUE;")
-        domains_map = {r["base_url"].rstrip("/").lower(): {"store_name": r["store_name"], "base_url": r["base_url"]} for r in db_domains}
+        domains_map = {
+            r["base_url"].rstrip("/").lower(): {"store_name": r["store_name"], "base_url": r["base_url"]}
+            for r in db_domains
+        }
         if DOMAINS_FILE.is_file():
             with DOMAINS_FILE.open(mode="r", newline="", encoding="utf-8-sig") as f:
                 for row in csv.DictReader(f):
@@ -183,10 +199,10 @@ async def run_discovery():
                         if url and name:
                             domains_map[url.rstrip("/").lower()] = {"store_name": name, "base_url": url}
         domains = list(domains_map.values())
+
         existing_rows = await conn.fetch("SELECT sku_group, url FROM tracked_products WHERE sku_group IS NOT NULL;")
         existing_pairs = {(r["sku_group"], r["url"]) for r in existing_rows}
 
-    # Combină produsele din DB cu semințele noi din catalog_seeds.csv
     targets_by_sku: dict[str, dict] = {}
     for r in db_products:
         targets_by_sku[r["sku_group"]] = {
@@ -207,21 +223,25 @@ async def run_discovery():
     base_products = list(targets_by_sku.values())
     print(f"📦 Total grupuri SKU de scanat: {len(base_products)}")
 
-    async with CurlAsyncSession(impersonate="chrome") as curl_client, httpx.AsyncClient() as http_client:
+    async with CurlAsyncSession(impersonate="chrome") as curl_client:
         for dom in domains:
             print(f"🔎 Scanez catalogul {dom['store_name']} ({dom['base_url']})...")
             urls = await collect_competitor_urls(curl_client, dom["base_url"])
             print(f"   Am indexat {len(urls)} URL-uri din sitemap.")
 
+            # Pre-tokenizare o singură dată per magazin (evită blocajul CPU la 100k+ URL-uri)
+            tokenized_urls = [(u, tokenize(u.rstrip("/").split("/")[-1])) for u in urls]
+
             for prod in base_products:
-                candidates = find_best_candidate_urls(urls, prod["label"], top_n=10)
+                candidates = find_best_candidate_urls(tokenized_urls, prod["label"], top_n=6)
 
                 already_tracked = next((u for u in candidates if (prod["sku_group"], u) in existing_pairs), None)
                 if already_tracked:
                     continue
 
                 for cand_url in candidates:
-                    parsed = await fetch_and_parse_product(http_client, cand_url)
+                    # Trimitem curl_client direct în extractor (trece de WAF-ul de pe Climatico etc.)
+                    parsed = await fetch_and_parse_product(curl_client, cand_url)
                     if not parsed or parsed.get("price") is None:
                         continue
 

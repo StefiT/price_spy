@@ -215,7 +215,7 @@ def parse_product_html(html: str) -> dict:
 
 async def fetch_and_parse_product(client: httpx.AsyncClient, url: str) -> dict | None:
     try:
-        resp = await client.get(url, headers=HEADERS, follow_redirects=True, timeout=20.0)
+        resp = await client.get(url, headers=HEADERS, **({"allow_redirects": True} if "curl_cffi" in type(client).__module__ else {"follow_redirects": True}), timeout=20.0)
         if resp.status_code == 410:
             print(f"[410 Gone] Produs indisponibil definitiv: {url}")
             return None
