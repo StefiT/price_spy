@@ -1,24 +1,58 @@
 import asyncio
+import csv
 import gzip
 import html as html_lib
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from curl_cffi.requests import AsyncSession as CurlAsyncSession
 import httpx
 from db import get_db_pool
 from extractor import fetch_and_parse_product
 
-STOPWORDS = {"cu", "de", "la", "in", "si", "pentru", "din", "pe", "sau", "tip", "set", "alb", "negru", "consola", "jocuri"}
-VARIANT_TOKENS = {"pro", "slim", "mini", "max", "ultra", "plus", "lite", "oled", "digital", "disc"}
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SEEDS_FILE = ROOT_DIR / "catalog_seeds.csv"
+DOMAINS_FILE = ROOT_DIR / "domains.csv"
+
+STOPWORDS = {
+    "cu", "de", "la", "in", "si", "pentru", "din", "pe", "sau", "tip", "set",
+    "alb", "negru", "invertor", "hibrid", "trifazat", "monofazat", "grid",
+    "baterie", "acumulator", "panou", "fotovoltaic", "solar", "modul",
+    "statie", "incarcare", "auto", "smart", "meter", "eu", "wlan", "fe",
+}
+VARIANT_TOKENS = {"pro", "slim", "mini", "max", "ultra", "plus", "lite", "neo", "gx"}
 
 
 def tokenize(text: str) -> set[str]:
     nfkd = unicodedata.normalize("NFKD", text or "")
     clean = "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
-    clean = re.sub(r"\b(\d+)[\s-]+(tb|gb|mb|w|kw|v|hz)\b", r"\1\2", clean)
-    tokens = set(re.findall(r"[a-z0-9]{2,}", clean))
+    # 6.0 -> 6, 10.0 -> 10
+    clean = re.sub(r"\b(\d+)\.0\b", r"\1", clean)
+    # 5.1 -> 51 (unele slug-uri scot punctul, altele pun cratimă)
+    clean = re.sub(r"\b(\d+)[\s-]+(tb|gb|mb|w|kw|kwh|v|hz|ah)\b", r"\1\2", clean)
+    tokens = set(re.findall(r"[a-z0-9]{2,}|\b\d\b", clean))
     return tokens - STOPWORDS
+
+
+def load_catalog_seeds() -> list[dict]:
+    if not SEEDS_FILE.is_file():
+        return []
+    seeds = []
+    with SEEDS_FILE.open(mode="r", newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            sku = (row.get("sku_group") or "").strip()
+            label = (row.get("label") or "").strip()
+            if not sku or not label:
+                continue
+            seeds.append({
+                "sku_group": sku,
+                "label": label,
+                "ref_price": None,
+                "min_price": float(row["min_price"]) if row.get("min_price") else None,
+                "max_price": float(row["max_price"]) if row.get("max_price") else None,
+            })
+    return seeds
 
 
 def _parse_sitemap_text(text: str) -> tuple[list[str], list[str]]:
@@ -129,7 +163,7 @@ def find_best_candidate_urls(candidate_urls: list[str], product_label: str, top_
 async def run_discovery():
     pool = await get_db_pool()
     async with pool.acquire() as conn:
-        base_products = await conn.fetch(
+        db_products = await conn.fetch(
             """
             SELECT DISTINCT ON (sku_group) sku_group, label,
                    (SELECT price FROM price_snapshots WHERE product_id = tracked_products.id ORDER BY recorded_at DESC LIMIT 1) AS ref_price
@@ -138,9 +172,40 @@ async def run_discovery():
             ORDER BY sku_group, is_competitor ASC, id ASC;
             """
         )
-        domains = await conn.fetch("SELECT store_name, base_url FROM competitor_domains WHERE active = TRUE;")
+        db_domains = await conn.fetch("SELECT store_name, base_url FROM competitor_domains WHERE active = TRUE;")
+        domains_map = {r["base_url"].rstrip("/").lower(): {"store_name": r["store_name"], "base_url": r["base_url"]} for r in db_domains}
+        if DOMAINS_FILE.is_file():
+            with DOMAINS_FILE.open(mode="r", newline="", encoding="utf-8-sig") as f:
+                for row in csv.DictReader(f):
+                    if (row.get("active") or "").strip().lower() == "true":
+                        url = (row.get("base_url") or "").strip()
+                        name = (row.get("store_name") or "").strip()
+                        if url and name:
+                            domains_map[url.rstrip("/").lower()] = {"store_name": name, "base_url": url}
+        domains = list(domains_map.values())
         existing_rows = await conn.fetch("SELECT sku_group, url FROM tracked_products WHERE sku_group IS NOT NULL;")
         existing_pairs = {(r["sku_group"], r["url"]) for r in existing_rows}
+
+    # Combină produsele din DB cu semințele noi din catalog_seeds.csv
+    targets_by_sku: dict[str, dict] = {}
+    for r in db_products:
+        targets_by_sku[r["sku_group"]] = {
+            "sku_group": r["sku_group"],
+            "label": r["label"],
+            "ref_price": float(r["ref_price"]) if r["ref_price"] else None,
+            "min_price": None,
+            "max_price": None,
+        }
+    for seed in load_catalog_seeds():
+        sku = seed["sku_group"]
+        if sku not in targets_by_sku:
+            targets_by_sku[sku] = seed
+        else:
+            targets_by_sku[sku]["min_price"] = seed["min_price"]
+            targets_by_sku[sku]["max_price"] = seed["max_price"]
+
+    base_products = list(targets_by_sku.values())
+    print(f"📦 Total grupuri SKU de scanat: {len(base_products)}")
 
     async with CurlAsyncSession(impersonate="chrome") as curl_client, httpx.AsyncClient() as http_client:
         for dom in domains:
@@ -153,7 +218,6 @@ async def run_discovery():
 
                 already_tracked = next((u for u in candidates if (prod["sku_group"], u) in existing_pairs), None)
                 if already_tracked:
-                    print(f"   ℹ️ Deja monitorizat [{dom['store_name']}]: {already_tracked}")
                     continue
 
                 for cand_url in candidates:
@@ -161,8 +225,12 @@ async def run_discovery():
                     if not parsed or parsed.get("price") is None:
                         continue
 
-                    ref_price = float(prod["ref_price"]) if prod["ref_price"] else None
-                    if ref_price and parsed["price"] < ref_price * 0.45:
+                    price = float(parsed["price"])
+                    if prod["min_price"] and price < prod["min_price"]:
+                        continue
+                    if prod["max_price"] and price > prod["max_price"]:
+                        continue
+                    if prod["ref_price"] and price < prod["ref_price"] * 0.45:
                         continue
 
                     async with pool.acquire() as conn:
@@ -176,7 +244,8 @@ async def run_discovery():
                             prod["sku_group"], dom["store_name"], parsed.get("name") or prod["label"], cand_url,
                         )
                         if inserted:
-                            print(f"   ✅ Descoperit automat [{dom['store_name']}]: {parsed.get('name')} -> {parsed['price']} RON")
+                            existing_pairs.add((prod["sku_group"], cand_url))
+                            print(f"   ✅ Descoperit [{dom['store_name']}] ({prod['sku_group']}): {parsed.get('name')} -> {price} RON")
                     break
 
     await pool.close()
